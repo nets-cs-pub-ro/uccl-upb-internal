@@ -1,0 +1,68 @@
+Bootstrap: docker
+From: nvidia/cuda:12.3.2-devel-ubuntu22.04
+
+%environment
+    export DEBIAN_FRONTEND=noninteractive
+    export PATH=/usr/local/bin:$PATH
+
+%post
+    PY_VER=3.13
+    
+    export DEBIAN_FRONTEND=noninteractive
+    
+    rm -f /etc/apt/sources.list.d/cuda*.list /etc/apt/sources.list.d/nvidia-ml.list || true
+    
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+        software-properties-common \
+        build-essential cmake git ninja-build g++ make patchelf \
+        rdma-core libibverbs-dev \
+        libgoogle-glog-dev libgflags-dev libgtest-dev libelf-dev \
+        libnuma-dev libdrm-dev libdrm-amdgpu1 \
+        pkg-config zlib1g-dev curl && \
+    \
+    add-apt-repository ppa:deadsnakes/ppa && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+        python${PY_VER} python${PY_VER}-dev python${PY_VER}-venv python3-setuptools python3-distutils && \
+    \
+    curl -sS https://bootstrap.pypa.io/get-pip.py | python${PY_VER} && \
+    ln -sf /usr/bin/pip${PY_VER} /usr/local/bin/pip && \
+    ln -sf /usr/bin/python${PY_VER} /usr/local/bin/python${PY_VER} && \
+    \
+    rm -rf /var/lib/apt/lists/*
+    
+    python${PY_VER} -m pip install --no-cache-dir build auditwheel pybind11
+    
+    python${PY_VER} -m pip install --no-cache-dir torch torchvision torchaudio \
+        --index-url https://download.pytorch.org/whl/cu128
+    
+    python${PY_VER} -m pip install --no-cache-dir --upgrade setuptools
+    
+    ln -sf /usr/bin/python${PY_VER} /usr/local/bin/python3 && \
+    ln -sf /usr/bin/python${PY_VER}-config /usr/local/bin/python3-config
+
+%runscript
+    exec /bin/bash "$@"
+
+%startscript
+    exec /bin/bash "$@"
+
+%labels
+    Author YourName
+    Version v1.0
+    Description CUDA 12.3.2 with Python 3.13 and PyTorch
+
+%help
+    This container includes:
+    - NVIDIA CUDA 12.3.2 development tools
+    - Python 3.13
+    - PyTorch with CUDA 12.8 support
+    - Build tools and dependencies
+    - Used to build and run uccl
+    
+    Usage:
+        apptainer shell --nv uccl.sif
+        apptainer exec --nv uccl.sif python3 your_script.py
+    
+    Remember to use --nv flag for GPU access!
