@@ -1,108 +1,152 @@
-# !/bin/bash
-# Usage ./run_nccl_test.sh <rank>
-#
+#!/bin/bash
+set -euo pipefail
 
-if [ -z "$UCCL_HOME" ]; then
-	echo "UCCL_HOME env var is not set"
-	exit 1
+# Usage: ./run_nccl_test.sh <rank:0|1> [uccl|nccl]
+
+if [[ -z "${UCCL_HOME:-}" ]]; then
+  echo "UCCL_HOME env var is not set"
+  exit 1
 fi
 
-source "$UCCL_HOME"/scripts/shared.sh
+ulimit -l unlimited
+ulimit -s unlimited
 
-RANK=${1}
-TEST=${2:-"uccl"}
-NUM_PROCS=${2:-1}
-NUM_GPUS_PER_PROC=${3:-3}
-PROG_OPTION=${4:-0}
-PROCS_PER_NODE=${5:-1}
+source "$UCCL_HOME/scripts/shared.sh"
 
-# Names of HCAs.
-HCA_NAMES="mlx5_2:1,mlx5_3:1,mlx5_6:1"
-# Name of Control NIC.
-CTRL_NIC="bond0.33@bond0"
-# Path of NCCL
+if [[ $# -lt 1 ]]; then
+  echo "Usage: $0 <rank:0|1> [uccl|nccl]"
+  exit 1
+fi
+
+RANK="$1"
+TEST="${2:-uccl}"
+
+if [[ "$RANK" != "0" && "$RANK" != "1" ]]; then
+  echo "Rank must be 0 or 1"
+  exit 1
+fi
+
+NUM_PROCS=2
+NUM_GPUS_PER_PROC=3
+
+CTRL_NIC="${UCCL_TEST_OOB_IFACE:-bond0.33}"
+MASTER_PORT="${UCCL_TEST_MASTER_PORT:-8282}"
+STATE_TAG="${UCCL_TEST_TAG:-manual}"
+STATE_DIR="${UCCL_HOME}/collective/rdma/tests/.state/${STATE_TAG}"
+TIMEOUT_SEC="${UCCL_TEST_TIMEOUT_SEC:-180}"
+DRY_RUN="${UCCL_TEST_DRY_RUN:-0}"
+ALLOW_PXB="${UCCL_TEST_ALLOW_PXB:-1}"
+DISABLE_HCA_LOOKUP="${UCCL_TEST_DISABLE_HCA_LOOKUP:-0}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MASTER_FILE="${STATE_DIR}/master_addr.txt"
+NODE_FILE="${STATE_DIR}/node_${RANK}.ip"
+
 NCCL_PATH="${UCCL_HOME}/thirdparty/nccl/build/lib"
 
-# Number of channels.
-NUM_CHANNELS=8
-# Chunk size.
-# 131072, 262144, 524288
+NUM_CHANNELS=2
 P2P_NET_CHUNKSIZE=524288
-# Buffer size.
 BUFFSIZE=8388608
-# Number of channels per NET peer.
-# CHANNELS_NET_PEER=-1
-CHANNELS_NET_PEER=8
-# Algorithm
-# TREE, RING
-ALGO=-1
-
-NCCL_PROTO=-1
-
-NUM_QPS_PER_CONNECTION=4
+CHANNELS_NET_PEER=2
+ALGO="${UCCL_TEST_NCCL_ALGO:-}"
+NUM_QPS_PER_CONNECTION=2
 SPLIT_DATA_ON_QPS=1
 
+wait_for_file() {
+  local path="$1"
+  local waited=0
+  while [[ ! -s "$path" ]]; do
+    sleep 1
+    waited=$((waited + 1))
+    if (( waited >= TIMEOUT_SEC )); then
+      echo "Timed out waiting for $path"
+      exit 1
+    fi
+  done
+}
 
-if [ "$PROG_OPTION" -eq 0 ]; then
-    PROG_NAME=all_reduce_perf
-    # We force allreduce to use Simple protocol to avoid outlier for both UCCL and NCCL.
-    NCCL_PROTO="Simple"
-elif [ "$PROG_OPTION" -eq 1 ]; then
-    PROG_NAME=alltoall_perf
-else
-    PROG_NAME=sendrecv_perf
+local_ip() {
+  ip -o -4 addr show dev "$1" 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}'
+}
+
+LOCAL_IP="$(local_ip "$CTRL_NIC")"
+if [[ -z "$LOCAL_IP" ]]; then
+  echo "Could not get IPv4 on ${CTRL_NIC}"
+  exit 1
+fi
+if [[ ! -f "$TEMPLATE_FILE" ]]; then
+  echo "Missing template file: $TEMPLATE_FILE"
+  exit 1
 fi
 
+mkdir -p "$STATE_DIR"
+echo "$LOCAL_IP" > "$NODE_FILE"
 
-if [ "$TEST" = "nccl" ]; then
-    echo "Running NCCL test"
-    PLUGIN_PATH=""
-elif [ "$TEST" = "uccl" ]; then
-    echo "Running UCCL test"
-    PLUGIN_PATH="uccl"
-	export LD_LIBRARY_PATH="${UCCL_HOME}/collective/rdma":${LD_LIBRARY_PATH}
-    #PLUGIN_PATH=`python -c "import uccl; print(uccl.nccl_plugin_path())"`
-    echo "PLUGIN_PATH: ${PLUGIN_PATH}"
-    echo "LD_LIBRARY_PATH: ${LD_LIBRARY_PATH}"
-else
-    echo "Unsupport benchmark type."
-    exit 1
+if [[ "$RANK" == "0" ]]; then
+  echo "${LOCAL_IP}:${MASTER_PORT}" > "$MASTER_FILE"
+  wait_for_file "${STATE_DIR}/node_0.ip"
+  wait_for_file "${STATE_DIR}/node_1.ip"
+  NODE0_IP="$(cat "${STATE_DIR}/node_0.ip")"
+  NODE1_IP="$(cat "${STATE_DIR}/node_1.ip")"
 fi
 
-NVLINK_ON=1
-NVLINK_OFF=$((1 - NVLINK_ON))
+wait_for_file "$MASTER_FILE"
+MASTER_ADDR="$(cat "$MASTER_FILE")"
 
-echo "Running test: ${PROG_NAME}, ${TEST}, ${NUM_PROCS} nodes, ${NUM_GPUS_PER_PROC} GPUs per process, $((NUM_PROCS * NUM_GPUS_PER_PROC)) GPUs in total."
+# Build active HCA map: mlxX -> mlxX:port
+HCA_NAMES="${UCCL_TEST_HCA_NAMES:-${NCCL_IB_HCA:-}}"
 
-echo -e "Details: NCCL_NCHANNELS=${NUM_CHANNELS} \n\t NCCL_P2P_NET_CHUNKSIZE=${P2P_NET_CHUNKSIZE} \n\t NCCL_BUFFSIZE=${BUFFSIZE} \n\t NCCL_NCHANNELS_PER_NET_PEER=${CHANNELS_NET_PEER} \n\t NCCL_ALGO=${ALGO} \n\t NCCL_IB_QPS_PER_CONNECTION=${NUM_QPS_PER_CONNECTION} \n\t NCCL_IB_SPLIT_DATA_ON_QPS=${SPLIT_DATA_ON_QPS} \n\t NVLINK_ON=${NVLINK_ON} \n\t NCCL_IB_HCA=${HCA_NAMES}"
+if [[ "$TEST" == "nccl" ]]; then
+  PLUGIN_PATH=""
+elif [[ "$TEST" == "uccl" ]]; then
+  PLUGIN_PATH="uccl"
+  export LD_LIBRARY_PATH="${UCCL_HOME}/collective/rdma:${LD_LIBRARY_PATH:-}"
+else
+  echo "Unsupported test type: $TEST"
+  exit 1
+fi
 
-echo $NUM_PROCS
-echo $PROCS_PER_NODE
+echo "Rank=$RANK local_ip=$LOCAL_IP master=$MASTER_ADDR"
+echo "NCCL_IB_HCA=$HCA_NAMES"
+
 export NCCL_IB_DISABLE=0
 export NCCL_DEBUG=INFO
-export NCCL_IB_HCA=${HCA_NAMES}
-export NCCL_IB_QPS_PER_CONNECTION=${NUM_QPS_PER_CONNECTION}
-export NCCL_IB_SPLIT_DATA_ON_QPS=${SPLIT_DATA_ON_QPS}
+export NCCL_SOCKET_IFNAME="$CTRL_NIC"
+export NCCL_IB_HCA="$HCA_NAMES"
+export NCCL_IB_QPS_PER_CONNECTION="$NUM_QPS_PER_CONNECTION"
+export NCCL_IB_SPLIT_DATA_ON_QPS="$SPLIT_DATA_ON_QPS"
 export NCCL_IB_PCI_RELAXED_ORDERING=1
-export NCCL_P2P_DISABLE=${NVLINK_OFF}
-export NCCL_SHM_DISABLE=${NVLINK_OFF}
+export NCCL_P2P_DISABLE=0
+export NCCL_SHM_DISABLE=0
 export NCCL_IB_GID_INDEX=3
-export NCCL_ALGO=${ALGO}
-export NCCL_MAX_NCHANNELS=${NUM_CHANNELS}
-export NCCL_MIN_NCHANNELS=${NUM_CHANNELS}
+if [[ -n "$ALGO" ]]; then
+  export NCCL_ALGO="$ALGO"
+else
+  unset NCCL_ALGO
+fi
+export NCCL_MAX_NCHANNELS="$NUM_CHANNELS"
+export NCCL_MIN_NCHANNELS="$NUM_CHANNELS"
 export NCCL_IGNORE_CPU_AFFINITY=1
 export NCCL_SOCKET_NTHREADS=2
-export NCCL_NCHANNELS_PER_NET_PEER=${CHANNELS_NET_PEER}
-export NCCL_P2P_NET_CHUNKSIZE=${P2P_NET_CHUNKSIZE}
-export NCCL_BUFFSIZE=${BUFFSIZE}
+export NCCL_NCHANNELS_PER_NET_PEER="$CHANNELS_NET_PEER"
+export NCCL_P2P_NET_CHUNKSIZE="$P2P_NET_CHUNKSIZE"
+export NCCL_BUFFSIZE="$BUFFSIZE"
 export NCCL_DMABUF_ENABLE=1
-export LD_LIBRARY_PATH=${NCCL_PATH}:${LD_LIBRARY_PATH}
+export LD_LIBRARY_PATH="$NCCL_PATH:${LD_LIBRARY_PATH:-}"
 export NCCL_IB_MERGE_NICS=0
 export NCCL_NVLS_ENABLE=0
 export NCCL_CROSS_NIC=2
 export NCCL_PXN_DISABLE=1
-export NCCL_NET_PLUGIN=${PLUGIN_PATH}
+if [[ -n "$PLUGIN_PATH" ]]; then
+  export NCCL_NET_PLUGIN="$PLUGIN_PATH"
+else
+  unset NCCL_NET_PLUGIN
+fi
 export UCCL_PIN_TO_NUMA=0
 export UCCL_NUM_ENGINES=1
 
-NCCL_DEBUG=INFO GLOG_v=1 ./nccl_reduce_multi -m 172.24.3.1:8282 -n 3 -r $1
+NCCL_DEBUG=INFO GLOG_v=4 "${SCRIPT_DIR}/nccl_reduce_multi" \
+  -m "$MASTER_ADDR" \
+  -n "$NUM_GPUS_PER_PROC" \
+  -N "$NUM_PROCS" \
+  -r "$RANK"
